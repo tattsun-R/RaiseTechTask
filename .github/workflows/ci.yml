@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 0 * * 1" # 毎週月曜 09:23 JST（依存の脆弱性の新規公開を検知）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # contextLoads テストが localhost:3307 の MySQL に接続するため、docker-compose.yml と同じ構成で起動する
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: pokemon_index
+          MYSQL_USER: user
+          MYSQL_PASSWORD: password
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ppassword"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - run: chmod +x gradlew && ./gradlew build --no-daemon
+      - name: 依存関係の一覧（監査ログ用）
+        run: ./gradlew dependencies --configuration runtimeClasspath --no-daemon | grep -E 'spring-(core|web)|tomcat-embed-core|jackson-databind|mysql-connector' | sort -u | head -20
+
+  # docker-compose.yml の MySQL を実際に起動し、接続できる範囲を確認する
+  docker-compose:
+    runs-on: ubuntu-latest
+    env:
+      DB_USER: user
+      DB_PASS: password # docker-compose.yml のサンプル値と同じ
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: docker compose で MySQL を起動
+        run: docker compose up -d --build
+      - name: 初期データの投入完了を待つ（ホストから 127.0.0.1:3307 で接続）
+        run: |
+          for i in $(seq 1 60); do
+            if mysql -h 127.0.0.1 -P 3307 -u"$DB_USER" -p"$DB_PASS" -N -e "SELECT COUNT(*) FROM pokemon_index.pokemon_index" 2>/dev/null; then exit 0; fi
+            sleep 5
+          done
+          docker compose logs db; exit 1
+      - name: ポートが 127.0.0.1 だけに公開されていること
+        run: |
+          docker compose port db 3306
+          test "$(docker compose port db 3306)" = "127.0.0.1:3307"
+      - name: ホストの外部向けアドレスからは接続できないこと
+        run: |
+          HOST_IP=$(hostname -I | awk '{print $1}')
+          echo "host ip: $HOST_IP"
+          if mysql -h "$HOST_IP" -P 3307 -u"$DB_USER" -p"$DB_PASS" --connect-timeout=5 -e "SELECT 1" 2>&1; then
+            echo "外部向けアドレスから接続できてしまった"; exit 1
+          fi
+      - name: コンテナ間通信（同じ Compose ネットワークからサービス名 db で接続）
+        run: |
+          NET=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$(docker compose ps -q db)")
+          docker run --rm --network "$NET" --entrypoint mysql "$(docker compose images -q db | head -1)" \
+            -h db -P 3306 -u"$DB_USER" -p"$DB_PASS" -N -e "SELECT COUNT(*) FROM pokemon_index.pokemon_index"
+      - name: アプリを起動し、Compose の MySQL から API でデータを取得できること
+        run: |
+          chmod +x gradlew && ./gradlew bootJar --no-daemon
+          java -jar build/libs/*-SNAPSHOT.jar > app.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf localhost:8080/pokemon_index > all.json && break; sleep 2; done
+          test -s all.json || { cat app.log; exit 1; }
+          python3 -c "import json;d=json.load(open('all.json'));print(len(d),'rows');assert len(d)==9"
+          curl -sf -G localhost:8080/pokemon_index/types --data-urlencode "type=くさ" | python3 -c "import json,sys;d=json.load(sys.stdin);print(len(d),'rows (type=くさ)');assert len(d)>0"
+      - name: 後片付け
+        if: always()
+        run: docker compose down -v

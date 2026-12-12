@@ -12,7 +12,7 @@ services:
       MYSQL_USER: user
       MYSQL_PASSWORD: password
     ports:
-      - 3307:3306
+      - "127.0.0.1:3307:3306" # ホストのみに公開（同一ネットワーク上の他端末からの接続を防ぐ）
     volumes:
       - ./sql:/docker-entrypoint-initdb.d
       - my-vol:/var/lib/mysql
